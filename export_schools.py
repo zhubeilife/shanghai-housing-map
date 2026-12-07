@@ -101,6 +101,9 @@ def note_of(r, primary=None):
         parts.append("补充")
     if r["stage"] == "junior" and (r["method_detail"] or "").startswith("电脑派位"):
         parts.append("电脑派位")
+    condition = (r["method_detail"] or "").split("；", 1)[0]
+    if re.search(r"统筹安排|[东西南北]单元|楼(?:及)?(?:以上|以下)|未在.+就读", condition):
+        parts.append(condition)
     if r["via_primary"]:
         parts.append(f"经{r['via_primary']}")
     return " / ".join(parts)
@@ -155,8 +158,9 @@ def main():
         geo.setdefault(r["estate_id"], (r["lng"], r["lat"]))
 
     rows = conn.execute(
-        "SELECT es.*, e.name AS estate, e.district AS e_dist, e.street FROM estate_schools es "
-        "JOIN estates e ON e.id = es.estate_id "
+        "SELECT es.*, e.name AS estate, e.district AS e_dist, e.street, p.street_osm "
+        "FROM estate_schools es JOIN estates e ON e.id = es.estate_id "
+        "LEFT JOIN estate_places p ON p.estate_id=e.id AND p.geo_method IN ('geocode','poi') "
         f"WHERE es.stage IN ({','.join('?' * len(STAGES))}) "
         "ORDER BY es.estate_id, es.stage, es.school", STAGES).fetchall()
     years = sorted({r["zone_year"] for r in rows})
@@ -185,14 +189,25 @@ def main():
         return next(iter(towns)) if len(towns) == 1 else None
 
     primaries = {(r["estate_id"], r["district"], r["school"]): r for r in rows if r["stage"] == "primary"}
+    evidence_towns = defaultdict(lambda: defaultdict(set))
+    for r in rows:
+        if t := zone_town(r):
+            evidence_towns[r["estate_id"]][r["stage"]].add(t)
 
     # 小区 → 兜底街镇
-    estate_town, how = {}, defaultdict(int)
+    estate_town, confirmed_town, how = {}, {}, defaultdict(int)
     for r in rows:
         eid = r["estate_id"]
         if eid in estate_town:
             continue
         t = town_name(r["e_dist"], (r["street"] or "").strip())
+        position = town_name(r["e_dist"], r["street_osm"] or "")
+        pt = evidence_towns[eid].get("primary", set())
+        jt = evidence_towns[eid].get("junior", set())
+        # 同一住宅在两份招生表各被写到一个不同街镇时，用已有的实际地理位置归组。
+        if (r["e_dist"] == "浦东" and len(pt) == len(jt) == 1 and pt != jt
+                and position in pt | jt and (not t or t == position)):
+            confirmed_town[eid] = position
         if t:
             k = "street"
         elif eid in geo:
@@ -206,13 +221,21 @@ def main():
     agg = defaultdict(lambda: defaultdict(lambda: defaultdict(OrderedDict)))
     located_estates = {}
     for r in rows:
+        eid = r["estate_id"]
         primary = primaries.get((r["estate_id"], r["district"], r["via_primary"]))
-        t = zone_town(r) or zone_town(primary) or estate_town[r["estate_id"]]
+        official = zone_town(r) or zone_town(primary)
+        t = confirmed_town.get(eid) or official or estate_town[eid]
         if not t:
             continue
-        located_estates[r["estate_id"]] = r["e_dist"] or town_dist[t]
-        areas = agg[t][r["stage"]][r["school"]]
+        located_estates[eid] = r["e_dist"] or town_dist[t]
         note = note_of(r, primary if r["items"] in ("[]", None) else None)
+        if official and official != t:
+            note = " / ".join(filter(None, (note, f"公示街镇：{official}")))
+        school = r["school"]
+        if school != "统筹安排" and (r["method_detail"] or "").startswith("统筹安排"):
+            note = " / ".join(filter(None, (f"公示列于{school}", note)))
+            school = "统筹安排"
+        areas = agg[t][r["stage"]][school]
         prev = areas.get(r["estate"])
         if prev is None:
             areas[r["estate"]] = note
