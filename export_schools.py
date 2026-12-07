@@ -7,13 +7,15 @@
 
     python3 export_schools.py                 # 默认读 ../shanghai-ai-housing/data/housing.db
     python3 export_schools.py --db /path/to/housing.db
+    python3 export_schools.py --district 普陀   # 只刷新已有快照中指定区的记录
 
 从主仓库 shanghai-ai-housing 的数据库读「小区 → 对口学校」预计算结果
 （estate_schools 表，由主仓库 `scripts/estates.py schools` 根据各区教育局
 招生地段公示算出），按街镇聚合成 data/school_districts.json，供 build_map.py
 内联进地图。数据库只读打开，不会改动主仓库。
 
-小区落到哪个街镇：
+对口记录优先用招生地段表标注的街镇。由小学推出的初中沿用该小学匹配
+的地段街镇。公示遇到多个候选或没有街镇时，再按以下规则定位小区：
   1. estates.street 与 towns.json 的街镇全名（同区）完全一致 → 直接用；
   2. 否则用小区坐标（estate_geo，高德 GCJ-02，先转 WGS-84）做点在多边形判断；
   3. 都不行的小区不进地图（数量在结尾打印）。
@@ -26,6 +28,7 @@
     部分     对口表该条目标了「（部分）」，小区只有部分楼栋对口
     门牌段   按门牌号段命中，小区可能只有部分门牌在段内
     补充     来自补充公示
+    电脑派位  初中属于官方派位范围
     经XX小学 初中由对口小学推出（对口表按小学划初中）
     一贯制直升（推断） 不是正式对口，是一贯制学校的直升推断
 """
@@ -33,6 +36,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 from collections import OrderedDict, defaultdict
@@ -85,16 +89,18 @@ def point_in_ring(lng, lat, ring):
     return inside
 
 
-def note_of(r):
+def note_of(r, primary=None):
     parts = []
     if r["is_inferred"]:
         parts.append("一贯制直升（推断）")
-    if r["is_partial"]:
+    if r["is_partial"] or (primary and primary["is_partial"]):
         parts.append("部分")
-    if r["is_range"]:
+    if r["is_range"] or (primary and primary["is_range"]):
         parts.append("门牌段")
     if r["is_supplement"]:
         parts.append("补充")
+    if r["stage"] == "junior" and (r["method_detail"] or "").startswith("电脑派位"):
+        parts.append("电脑派位")
     if r["via_primary"]:
         parts.append(f"经{r['via_primary']}")
     return " / ".join(parts)
@@ -103,13 +109,31 @@ def note_of(r):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--db", default=DEFAULT_DB, help=f"主仓库数据库（默认 {DEFAULT_DB}）")
+    ap.add_argument("--district", help="只刷新指定区，沿用快照中其他区同一年的数据")
     args = ap.parse_args()
     if not os.path.exists(args.db):
         sys.exit(f"找不到主仓库数据库：{args.db}")
 
     with open(os.path.join(HERE, "data", "towns.json"), encoding="utf-8") as f:
         towns_geo = json.load(f)
-    town_by_name = {(t["dist"], t["name"]): t for t in towns_geo}
+    town_by_name = {(t["dist"], t["name"]) for t in towns_geo}
+    town_dist = {t["name"]: t["dist"] for t in towns_geo}
+    previous = None
+    if args.district:
+        if args.district not in town_dist.values():
+            ap.error(f"未知行政区：{args.district}")
+        if not os.path.exists(OUT):
+            ap.error("单区更新需要已有全市快照")
+        with open(OUT, encoding="utf-8") as f:
+            previous = json.load(f)
+
+    def town_name(district, street):
+        for name in (street, street.removesuffix("街道") + "路街道" if street.endswith("街道") else ""):
+            if (district, name) in town_by_name:
+                return name
+        if district == "普陀":
+            return {"长风街道": "长风新村街道", "曹杨街道": "曹杨新村街道"}.get(street)
+        return None
 
     def locate(lng, lat, district):
         for t in towns_geo:
@@ -136,19 +160,41 @@ def main():
         f"WHERE es.stage IN ({','.join('?' * len(STAGES))}) "
         "ORDER BY es.estate_id, es.stage, es.school", STAGES).fetchall()
     years = sorted({r["zone_year"] for r in rows})
+    if previous and (years != [previous["meta"]["year"]] or list(STAGES) != previous["meta"]["stages"]):
+        ap.error("数据年份或学段已变化，请刷新全市快照")
+    # 只有楼号、没有路名或小区名的碎片，无法在地图上指向唯一小区。
+    rows = [r for r in rows if not re.fullmatch(r"\d+(?:支弄|弄|号)", r["estate"])
+            and (not args.district or r["e_dist"] == args.district)]
 
-    # 小区 → 街镇
+    # 旧版主库没有 street 列，仍然可以使用小区街镇或坐标导出。
+    official_towns = {}
+    if any(col["name"] == "street" for col in conn.execute("PRAGMA table_info(school_zones)")):
+        for r in conn.execute(
+                "SELECT s.id, s.district, z.year, z.address_range, z.street FROM school_zones z "
+                "JOIN schools s ON s.id = z.school_id "
+                "WHERE z.street IS NOT NULL AND s.stage IN ('primary', 'junior')"):
+            town = town_name(r["district"], r["street"])
+            if town:
+                official_towns[r["id"], r["year"], r["address_range"]] = town
+
+    def zone_town(r):
+        if r is None or r["is_supplement"] or not r["school_id"]:
+            return None
+        evidence = {(r["school_id"], r["zone_year"], item) for item in json.loads(r["items"] or "[]")}
+        towns = {official_towns[key] for key in evidence if key in official_towns}
+        return next(iter(towns)) if len(towns) == 1 else None
+
+    primaries = {(r["estate_id"], r["district"], r["school"]): r for r in rows if r["stage"] == "primary"}
+
+    # 小区 → 兜底街镇
     estate_town, how = {}, defaultdict(int)
     for r in rows:
         eid = r["estate_id"]
         if eid in estate_town:
             continue
-        t = None
-        st = (r["street"] or "").strip()
-        if st and (r["e_dist"], st) in town_by_name:
-            t, k = st, "street"
-        elif st.endswith("街道") and (r["e_dist"], st[:-2] + "路街道") in town_by_name:
-            t, k = st[:-2] + "路街道", "street"
+        t = town_name(r["e_dist"], (r["street"] or "").strip())
+        if t:
+            k = "street"
         elif eid in geo:
             t, k = locate(*gcj2wgs(*geo[eid]), r["e_dist"]), "coord"
         else:
@@ -158,12 +204,15 @@ def main():
 
     # town → stage → school → estate → note
     agg = defaultdict(lambda: defaultdict(lambda: defaultdict(OrderedDict)))
+    located_estates = {}
     for r in rows:
-        t = estate_town[r["estate_id"]]
+        primary = primaries.get((r["estate_id"], r["district"], r["via_primary"]))
+        t = zone_town(r) or zone_town(primary) or estate_town[r["estate_id"]]
         if not t:
             continue
+        located_estates[r["estate_id"]] = r["e_dist"] or town_dist[t]
         areas = agg[t][r["stage"]][r["school"]]
-        note = note_of(r)
+        note = note_of(r, primary if r["items"] in ("[]", None) else None)
         prev = areas.get(r["estate"])
         if prev is None:
             areas[r["estate"]] = note
@@ -171,9 +220,6 @@ def main():
             areas[r["estate"]] = " / ".join(x for x in (prev, note) if x)
 
     out_towns = OrderedDict()
-    schools_seen = {s: set() for s in STAGES}
-    n_area = 0
-    town_dist = {t["name"]: t["dist"] for t in towns_geo}
     for t in sorted(agg, key=lambda k: (town_dist.get(k, ""), k)):
         entry = OrderedDict()
         for stage in STAGES:
@@ -187,23 +233,29 @@ def main():
                     continue
                 lst.append({"name": sname, "areas": [
                     {"n": n, **({"note": note} if note else {})} for n, note in sorted(areas.items())]})
-                schools_seen[stage].add(sname)
-                n_area += len(areas)
             entry[stage] = {"n": sum(len(s["areas"]) for s in lst), "schools": lst}
             if allocated:
                 entry[stage]["allocation"] = [{"n": n, **({"note": note} if note else {})}
                                               for n, note in sorted(allocated.items())]
         out_towns[t] = entry
 
-    dists = sorted({town_dist[t] for t in out_towns})
     # 各区收录情况：有对口记录并落进街镇的小区 / 主库该区小区总数（各区差异很大，页面上要说清楚）
     total_by_dist = dict(conn.execute(
         "SELECT district, COUNT(*) FROM estates WHERE district IS NOT NULL GROUP BY district").fetchall())
     got_by_dist = defaultdict(int)
-    for t in estate_town.values():
-        if t:
-            got_by_dist[town_dist[t]] += 1
+    for district in located_estates.values():
+        got_by_dist[district] += 1
     coverage = {d: [got_by_dist[d], total_by_dist.get(d, 0)] for d in sorted(total_by_dist)}
+    if previous:
+        out_towns.update((t, data) for t, data in previous["towns"].items() if town_dist.get(t) != args.district)
+        out_towns = OrderedDict(sorted(out_towns.items(), key=lambda kv: (town_dist.get(kv[0], ""), kv[0])))
+        coverage.update((d, counts) for d, counts in previous["meta"]["coverage"].items() if d != args.district)
+    schools_by_stage = {
+        stage: [s for town in out_towns.values() for s in town.get(stage, {}).get("schools", [])]
+        for stage in STAGES
+    }
+    n_area = sum(len(s["areas"]) for schools in schools_by_stage.values() for s in schools)
+    dists = {town_dist[t] for t in out_towns}
     meta = {
         "title": f"上海市 {'/'.join(map(str, years))} 年公办小学、初中招生地段（按小区）",
         "year": years[-1] if years else None,
@@ -211,10 +263,10 @@ def main():
         "districts": len(dists),
         "source": f"上海市各区教育局 {'/'.join(map(str, years))} 年义务教育阶段公办学校招生地段公示",
         "towns": len(out_towns),
-        "primary_schools": len(schools_seen["primary"]),
-        "junior_schools": len(schools_seen["junior"]),
+        "primary_schools": len({s["name"] for s in schools_by_stage["primary"]}),
+        "junior_schools": len({s["name"] for s in schools_by_stage["junior"]}),
         "coverage": coverage,
-        "estates": sum(1 for v in estate_town.values() if v),
+        "estates": sum(covered for covered, _ in coverage.values()),
         "areas": n_area,
         "built": date.today().isoformat(),
     }
@@ -223,7 +275,8 @@ def main():
 
     total = len(estate_town)
     print(f"小区 {total} 个：街镇名直接匹配 {how['street']}，坐标落点 {how['coord']}，"
-          f"落不进街镇 {how['miss']}（未进地图）")
+          f"公示街镇补定位 {how['miss'] - (total - len(located_estates))}，"
+          f"落不进街镇 {total - len(located_estates)}（未进地图）")
     print(f"→ {meta['districts']} 个区 / {meta['towns']} 个街镇；小学 {meta['primary_schools']} 所、"
           f"初中 {meta['junior_schools']} 所；"
           f"{n_area} 条学校×小区")

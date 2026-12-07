@@ -720,7 +720,7 @@ document.getElementById('distLegend').innerHTML =
 // ── 页脚：学区对口数据说明（各区收录的小区数差异很大，写清楚）──
 if(SCT.towns){
   document.getElementById('scFooter').innerHTML =
-    `<br>学区对口：${SCT.source||''}，按小区匹配后汇总到街镇（${SCT.districts} 个区 ${SCT.towns} 个街镇、${SCT.estates} 个小区；各区收录小区数差异较大，没有出现的小区不代表无对口），供参考，以当年招生政策为准。`;
+    `<br>学区对口：${SCT.source||''}，按小区匹配，优先按招生地段表所列街镇汇总（${SCT.districts} 个区 ${SCT.towns} 个街镇、${SCT.estates} 个小区；各区收录小区数差异较大，没有出现的小区不代表无对口），供参考，以当年招生政策为准。`;
 }
 
 // ── 新房楼盘（房天下；默认关闭，按单价着色，跟价位筛选联动）──
