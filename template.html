@@ -859,8 +859,8 @@ refreshStations();
 // 服务为标准 EPSG:3857 / 256px 缓存瓦片（/tile/{z}/{y}/{x}），无需令牌；放在底图之上、板块填色之下。
 // 是外部政府服务，地址可能变动：加载失败时只在图例里提示，不影响其它图层。
 map.createPane('planPane').style.zIndex = 250;
-const planLayer = L.tileLayer('https://map4.shanghai-map.net/arcgis/rest/services/planblock/MapServer/tile/{z}/{y}/{x}', {
-  pane:'planPane', opacity:.6, minZoom:12, maxZoom:19, maxNativeZoom:19,
+const planLayer = L.tileLayer('https://map6.shanghai-map.net:6443/geoscene/rest/services/planblock_dt/MapServer/tile/{z}/{y}/{x}', {
+  pane:'planPane', opacity:.6, minZoom:12, maxZoom:19, maxNativeZoom:18,
   attribution:'控规地块 © 上海市规划和自然资源局'});
 let planOk=false, planFail=0;
 planLayer.on('tileload', ()=>{ planOk=true; document.getElementById('planFail').style.display='none'; });
